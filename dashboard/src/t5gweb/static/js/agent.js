@@ -4,9 +4,10 @@ let currentAnalysisId = null
 let currentCaseNumber = null
 let showingRaw = false
 let pollErrorCount = 0
-let statusPollVersion = 0
-let statusLoopVersion = 0
+let latestStatusRequestId = 0
+let activePollLoopId = 0
 const MAX_POLL_ERRORS = 5
+const ACTIVE_ANALYSIS_KEY = 'activeAnalysis'
 const ACTIVE_ANALYSIS_MAX_AGE_MS = 2 * 60 * 60 * 1000
 
 $(document).ready(function () {
@@ -383,8 +384,7 @@ function triggerAnalysis (force) {
   // Resume polling the stored task instead of submitting again.
   const active = force ? null : getActiveAnalysis()
   if (active && active.case_number === currentCaseNumber) {
-    showAnalysisProgress('Analysis already in progress...')
-    pollStatus(active.task_id, active.case_number)
+    resumeStored(active, 'Analysis already in progress...')
     return
   }
 
@@ -399,17 +399,14 @@ function triggerAnalysis (force) {
     dataType: 'json',
     success: function (data) {
       if (data.task_id) {
-        if (data.queue_position != null && data.queue_length != null) {
+        if (data.duplicate) {
+          $('#analysis-status-text').text('Analysis already in progress...')
+        } else if (data.queue_position != null && data.queue_length != null) {
           $('#analysis-status-text').text(queuePositionText(data.queue_position, data.queue_length))
         } else {
           $('#analysis-status-text').text('Task queued. Polling for completion...')
         }
-        // Save to sessionStorage for resume on page reload
-        sessionStorage.setItem('activeAnalysis', JSON.stringify({
-          task_id: data.task_id,
-          case_number: currentCaseNumber,
-          started_at: Date.now()
-        }))
+        saveActiveAnalysis(data.task_id, currentCaseNumber)
         pollStatus(data.task_id, currentCaseNumber)
       }
     },
@@ -431,22 +428,41 @@ function showAnalysisProgress (text) {
   $('#analysis-status-text').text(text)
 }
 
-// The analysis saved by triggerAnalysis for resuming, or null. An expired
-// (likely lost) or unreadable entry is cleared.
+// The running analysis is kept in sessionStorage so a page reload or a
+// repeat click resumes it instead of submitting again.
+function saveActiveAnalysis (taskId, caseNumber) {
+  sessionStorage.setItem(ACTIVE_ANALYSIS_KEY, JSON.stringify({
+    task_id: taskId,
+    case_number: caseNumber,
+    started_at: Date.now()
+  }))
+}
+
+function clearActiveAnalysis () {
+  sessionStorage.removeItem(ACTIVE_ANALYSIS_KEY)
+}
+
+// The saved analysis, or null. An expired (likely lost) or unreadable entry
+// is cleared.
 function getActiveAnalysis () {
-  const stored = sessionStorage.getItem('activeAnalysis')
+  const stored = sessionStorage.getItem(ACTIVE_ANALYSIS_KEY)
   if (!stored) return null
   try {
     const active = JSON.parse(stored)
     if (Date.now() - active.started_at > ACTIVE_ANALYSIS_MAX_AGE_MS) {
-      sessionStorage.removeItem('activeAnalysis')
+      clearActiveAnalysis()
       return null
     }
     return active
   } catch (e) {
-    sessionStorage.removeItem('activeAnalysis')
+    clearActiveAnalysis()
     return null
   }
+}
+
+function resumeStored (active, message) {
+  showAnalysisProgress(message)
+  pollStatus(active.task_id, active.case_number)
 }
 
 function queuePositionText (position, length) {
@@ -459,16 +475,16 @@ function pollStatus (taskId, caseNumber) {
   // Each pollStatus call supersedes every older one: a superseded loop must
   // stop requesting and writing, or two loops overwrite each other's status
   // text every three seconds.
-  const loopVersion = ++statusLoopVersion
+  const loopId = ++activePollLoopId
   function poll () {
     // A superseded loop (new submission or page resume) or a case switch
     // ends here instead of firing another request.
-    if (loopVersion !== statusLoopVersion || caseNumber !== currentCaseNumber) return
-    const pollVersion = ++statusPollVersion
+    if (loopId !== activePollLoopId || caseNumber !== currentCaseNumber) return
+    const requestId = ++latestStatusRequestId
     // A reply is stale once a newer status poll has started or the
     // user moved on to another case.
     function isStale () {
-      return pollVersion !== statusPollVersion || caseNumber !== currentCaseNumber
+      return requestId !== latestStatusRequestId || caseNumber !== currentCaseNumber
     }
 
     $.ajax({
@@ -512,11 +528,11 @@ function pollStatus (taskId, caseNumber) {
         }
 
         if (data.state === 'SUCCESS') {
-          sessionStorage.removeItem('activeAnalysis')
+          clearActiveAnalysis()
           $('#analysis-progress').addClass('d-none')
           searchCase()
         } else if (data.state === 'FAILURE') {
-          sessionStorage.removeItem('activeAnalysis')
+          clearActiveAnalysis()
           $('#analysis-progress').addClass('d-none')
           showAlert('Analysis failed: ' + (data.error || 'Unknown error'), 'danger')
         } else {
@@ -528,7 +544,7 @@ function pollStatus (taskId, caseNumber) {
         pollErrorCount++
         if (pollErrorCount >= MAX_POLL_ERRORS) {
           pollErrorCount = 0
-          sessionStorage.removeItem('activeAnalysis')
+          clearActiveAnalysis()
           $('#analysis-progress').addClass('d-none')
           showAlert('Lost contact with analysis task after multiple retries. Please run a new analysis.', 'warning')
         } else {
@@ -613,8 +629,7 @@ function resumeOngoingAnalysis () {
 
   currentCaseNumber = active.case_number
   $('#case-number-input').val(active.case_number)
-  showAnalysisProgress('Resuming analysis...')
-  pollStatus(active.task_id, active.case_number)
+  resumeStored(active, 'Resuming analysis...')
 }
 
 function statusBadgeClass (status) {

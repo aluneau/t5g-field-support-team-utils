@@ -72,6 +72,14 @@ test('submission without queue metadata retains the original message', function 
   assert.equal(texts['#analysis-status-text'], 'Task queued. Polling for completion...')
 })
 
+test('a backend duplicate says the analysis is already in progress', function () {
+  const { context, requests, texts } = setup()
+  context.triggerAnalysis(false)
+  requests[0].success({ task_id: 'task-1', duplicate: true })
+  assert.equal(texts['#analysis-status-text'], 'Analysis already in progress...')
+  assert.equal(requests[1].url, '/api/ai/status/task-1')
+})
+
 test('pending polls show live positions and keep the three-second cadence', function () {
   const { context, requests, timers, texts } = setup()
   context.pollStatus('task-1', '01234567')
